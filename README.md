@@ -18,6 +18,39 @@ Why and how: the design plan in core,
 [`workbench/plans/2026-12-05-audio-c-callbacks-design.md`](https://github.com/going-haywire/haywire/blob/master/workbench/plans/2026-12-05-audio-c-callbacks-design.md)
 ([going-haywire/haywire#323](https://github.com/going-haywire/haywire/issues/323)).
 
+## What it exports
+
+`include/haywire_audiocore.h` is the whole ABI, and `haywire_audiocore.CDEF` declares it for cffi:
+
+```python
+import cffi
+import haywire_audiocore
+
+ffi = cffi.FFI()
+ffi.cdef(haywire_audiocore.CDEF)
+lib = ffi.dlopen(haywire_audiocore.library_path())
+assert lib.rt_abi_version() == haywire_audiocore.ABI_VERSION
+```
+
+A stream is a lock-free ring and a few atomic counters. Its callbacks (PortAudio's
+`rt_pa_input_callback` / `rt_pa_output_callback`, JACK's `rt_jack_*`) only copy: they never take
+the GIL, allocate, lock or log. A Python thread drains an input ring (`rt_input_read`) or fills an
+output ring (`rt_output_write`), and reads the counters (`rt_stream_counters`).
+
+## Development
+
+Needs CMake 3.20 or newer and a C compiler.
+
+```sh
+cmake -S . -B build && cmake --build build && ctest --test-dir build   # the C tests
+uv sync && uv run pytest                                                 # build, load through cffi
+```
+
+`src/haywire_audiocore/adc_gaps.tsv` is the ADC-gap table the C tests and haybale-audio's
+`AdcGaps` agree on. CI (`.github/workflows/ci.yml`) runs the C tests on every platform and under
+the sanitizers, and builds and tests every wheel with cibuildwheel; `release.yml` publishes them
+on a `vX.Y.Z` tag, to TestPyPI first.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
