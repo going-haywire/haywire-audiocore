@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "haywire-audiocore"
-version = "0.1.0"
+version = "0.0.1"
 description = "Haywire's realtime audio callbacks in C: a plain shared library loaded by haybale-audio through cffi"
 readme = "README.md"
 license = "MIT"
