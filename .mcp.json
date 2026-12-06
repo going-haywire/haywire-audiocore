@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "farmhand": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--project",
+        "../haywire-repo",
+        "--no-sync",
+        "--quiet",
+        "haywire",
+        "farmhand",
+        "bridge"
+      ]
+    }
+  }
+}

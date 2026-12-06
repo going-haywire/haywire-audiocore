@@ -1,0 +1,26 @@
+# Byte-compiled Python
+__pycache__/
+*.py[cod]
+
+# Builds: CMake, scikit-build-core, cibuildwheel
+/build/
+/_skbuild/
+/dist/
+/wheelhouse/
+*.egg-info/
+
+# Virtual environments
+/.venv/
+
+# Test caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Haywire's per-folder settings (a worktree's setup writes them)
+/.haywire/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
