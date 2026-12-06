@@ -1,0 +1,10 @@
+# Keeps the commit-pinned Actions current: one grouped pull request a week moves every pin.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

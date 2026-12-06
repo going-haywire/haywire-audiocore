@@ -1,0 +1,53 @@
+[build-system]
+requires = ["scikit-build-core>=0.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "haywire-audiocore"
+version = "0.0.1"
+description = "Haywire's realtime audio callbacks in C: a plain shared library loaded by haybale-audio through cffi"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [{ name = "Martin Froehlich" }]
+classifiers = [
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Sound/Audio",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/going-haywire/haywire-audiocore"
+Issues = "https://github.com/going-haywire/haywire/issues"
+
+[dependency-groups]
+dev = ["cffi>=1.17", "pytest>=8"]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+build-dir = "build/{wheel_tag}"
+# No Python headers and no Python API: one wheel per platform, py3-none-<platform>.
+wheel.py-api = "py3"
+wheel.packages = ["src/haywire_audiocore"]
+cmake.version = ">=3.20"
+sdist.exclude = [".github", ".claude", "t3.json", ".mcp.json", "CLAUDE.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.cibuildwheel]
+# The wheel is py3-none: one CPython per platform builds it.
+build = "cp312-*"
+skip = "*-musllinux_*"
+test-groups = ["dev"]
+test-command = "pytest {project}/tests -v"
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
+
+[tool.haywire.agents]
+# The docs folder whose `serve: developer` pages the Farmhand bridge serves to agent
+# sessions here: core's, through the core clone beside this repository.
+developer-docs = "../haywire-repo/docs"

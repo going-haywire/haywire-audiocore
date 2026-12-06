@@ -1,0 +1,63 @@
+# ADC-gap table: haybale-audio's AdcGaps (#344) and the C callback must agree on every row.
+# 'new <rate> <what>' starts a counter; 'reset' forgets the last block; a row is
+# <adc_time seconds> <frames> <frames missed before the block>. Times are Python's repr, which
+# strtod reads back as the same double.
+
+new 48000 the doctest: in time, then 512 frames missed
+1.0                    256   0
+1.0053333333333334     256   0
+1.0213333333333334     256   512
+
+new 48000 steady blocks miss nothing
+2.0                    256   0
+2.005333333333333      256   0
+2.010666666666667      256   0
+2.016                  256   0
+2.021333333333333      256   0
+2.026666666666667      256   0
+
+new 48000 jitter up to half a block is no loss
+1.0                    256   0
+1.0066666666666668     256   0
+1.0146666666666666     256   0
+1.0226875              256   129
+
+new 48000 a clock that went back only resets
+5.0                    256   0
+5.005333333333334      256   0
+1.0                    256   0
+1.0053333333333334     256   0
+1.0426666666666666     256   1536
+
+new 48000 a host API with no time (0) counts nothing
+1.0                    256   0
+0.0                    256   0
+1.0853333333333333     256   0
+1.0906666666666667     256   0
+1.1041666666666667     256   392
+
+new 2 halves round to even, as Python's round
+1.0                    2     0
+3.25                   2     2
+4.25                   2     0
+7.75                   2     5
+10.0                   2     2
+12.75                  2     4
+
+new 44100 odd blocks: half is floor division
+1.0                    255   0
+1.0086621315192745     255   0
+1.0173469387755103     255   128
+
+new 44100 a long hold at 44.1 kHz
+10.0                   512   0
+10.011609977324262     512   0
+11.093219954648527     512   47187
+
+new 48000 a stream started again after a pause: the gap is no loss
+1.0                    256   0
+1.0053333333333334     256   0
+reset
+9.0                    256   0
+9.005333333333333      256   0
+9.021333333333333      256   512
