@@ -49,7 +49,7 @@ uv sync && uv run pytest                                                 # build
 `src/haywire_audiocore/adc_gaps.tsv` is the ADC-gap table the C tests and haybale-audio's
 `AdcGaps` agree on. CI (`.github/workflows/ci.yml`) runs the C tests on every platform and under
 the sanitizers, and builds and tests every wheel with cibuildwheel; `release.yml` publishes them
-on a `vX.Y.Z` tag, to TestPyPI first.
+on a `vX.Y.Z` tag, to PyPI.
 
 ## License
 

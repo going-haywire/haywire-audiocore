@@ -1,9 +1,9 @@
 name: Release
 
 # On a version tag (vX.Y.Z, equal to pyproject.toml's version): build and test every wheel
-# through ci.yml, publish them to TestPyPI, and only then to PyPI. Both publish through trusted
-# publishing (no token) from the GitHub environment `pypi`. No sdist: the repository is the
-# source, and a platform without a wheel runs haybale-audio's Python callbacks.
+# through ci.yml, then publish them to PyPI through trusted publishing (no token) from the
+# GitHub environment `pypi`. No sdist: the repository is the source, and a platform without a
+# wheel runs haybale-audio's Python callbacks.
 # To retry a failed run: gh workflow run release.yml --ref vX.Y.Z
 # Every action is pinned to a commit, its version in the comment.
 
@@ -34,29 +34,9 @@ jobs:
     needs: version
     uses: ./.github/workflows/ci.yml
 
-  testpypi:
-    name: Publish to TestPyPI
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://test.pypi.org/p/haywire-audiocore
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: wheel-*
-          path: dist
-          merge-multiple: true
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          repository-url: https://test.pypi.org/legacy/
-          skip-existing: true
-
   pypi:
     name: Publish to PyPI
-    needs: testpypi
+    needs: build
     runs-on: ubuntu-latest
     environment:
       name: pypi
