@@ -1,0 +1,134 @@
+name: Publish
+
+# Publishes the wheels to PyPI through trusted publishing (no token) from the GitHub environment
+# `pypi`. A push to main that changes pyproject.toml's version (the merge of a release PR) builds
+# and tests every wheel through ci.yml, tags the merge commit vX.Y.Z and publishes, in this one
+# run: never tag by hand. A pushed vX.Y.Z tag (equal to pyproject.toml's version) publishes too,
+# and so does a run by hand on main (gh workflow run publish.yml --ref main): it tags main with
+# its version unless that tag exists, and refuses when the tag is on another commit.
+# No sdist: the repository is the source, and a platform without a wheel runs haybale-audio's
+# Python callbacks.
+# To retry a failed run: gh workflow run publish.yml --ref vX.Y.Z
+# Every action is pinned to a commit, its version in the comment.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.plan.outputs.enabled }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      # enabled: publish in this run. tag: the tag this run creates (on main only).
+      - name: Decide what to publish
+        id: plan
+        shell: python
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          import os, subprocess, sys, tomllib
+
+          def emit(enabled, tag=""):
+              line = f"enabled={'true' if enabled else 'false'}\ntag={tag}\n"
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  out.write(line)
+              print(line, end="")
+              sys.exit(0)
+
+          def git(*args):
+              return subprocess.run(["git", *args], capture_output=True, text=True)
+
+          version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          tag = f"v{version}"
+          ref, ref_type = os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_REF_TYPE"]
+
+          if ref_type == "tag":
+              if ref != tag:
+                  print(f"::error::{ref} is not {tag}, pyproject.toml's version. Nothing was uploaded.")
+                  sys.exit(1)
+              emit(True)
+
+          if ref != "main":
+              print(f"::error::Publishing runs on main or a version tag, not {ref}.")
+              sys.exit(1)
+
+          # Run by hand on main: publish main's version unless another commit holds its tag.
+          if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+              tagged = git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
+              if tagged.returncode != 0:
+                  emit(True, tag)
+              if tagged.stdout.strip() != os.environ["GITHUB_SHA"]:
+                  print(f"::error::{tag} already tags {tagged.stdout.strip()[:12]}, not main. Nothing was uploaded.")
+                  sys.exit(1)
+              emit(True)
+
+          before = os.environ.get("BEFORE_SHA", "")
+          old = git("show", f"{before}:pyproject.toml") if before.strip("0") else None
+          if old is None or old.returncode != 0:
+              print("No earlier pyproject.toml to compare with: nothing to release.")
+              emit(False)
+          if tomllib.loads(old.stdout)["project"]["version"] == version:
+              print("The version did not change in this push: nothing to release.")
+              emit(False)
+          if git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}").returncode == 0:
+              print(f"::warning::{tag} is already tagged: nothing released. Retry with: gh workflow run publish.yml --ref {tag}")
+              emit(False)
+          emit(True, tag)
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.enabled == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  # The workflow's own token pushes the tag, so the tag starts no second run.
+  tag:
+    name: Tag ${{ needs.plan.outputs.tag }}
+    needs: [plan, build]
+    if: needs.plan.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tag the merge commit
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+
+  pypi:
+    name: Publish to PyPI
+    needs: [plan, build, tag]
+    if: >-
+      ${{ !cancelled()
+      && needs.plan.outputs.enabled == 'true'
+      && needs.build.result == 'success'
+      && needs.tag.result != 'failure' }}
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/haywire-audiocore
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
