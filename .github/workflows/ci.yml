@@ -2,7 +2,7 @@ name: CI
 
 # The C tests (ctest) on every platform the wheels are for, the same tests under the sanitizers,
 # and the wheels themselves: cibuildwheel builds one py3-none wheel per platform and runs the
-# pytest smoke test against it. release.yml calls this workflow and publishes its wheels.
+# pytest smoke test against it. publish.yml calls this workflow and publishes its wheels.
 # Every action is pinned to a commit, its version in the comment.
 
 on:

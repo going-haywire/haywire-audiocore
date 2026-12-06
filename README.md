@@ -48,8 +48,15 @@ uv sync && uv run pytest                                                 # build
 
 `src/haywire_audiocore/adc_gaps.tsv` is the ADC-gap table the C tests and haybale-audio's
 `AdcGaps` agree on. CI (`.github/workflows/ci.yml`) runs the C tests on every platform and under
-the sanitizers, and builds and tests every wheel with cibuildwheel; `release.yml` publishes them
-on a `vX.Y.Z` tag, to PyPI.
+the sanitizers, and builds and tests every wheel with cibuildwheel; `publish.yml` publishes them
+to PyPI.
+
+## Releasing
+
+Open a release PR that only bumps `version` in `pyproject.toml`. Its merge into `main` publishes:
+`publish.yml` builds and tests every wheel, tags the merge commit `vX.Y.Z` and uploads the
+wheels to PyPI, in one run. Never tag by hand. To retry a failed run:
+`gh workflow run publish.yml --ref vX.Y.Z` (or `--ref main` when the tag was never made).
 
 ## License
 
