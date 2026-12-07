@@ -39,5 +39,9 @@ uint32_t rt_ring_write_planar(rt_ring *ring, float *const *planes, uint32_t fram
 uint32_t rt_ring_read(rt_ring *ring, float *dst, uint32_t frames);
 /* Consumer: de-interleave up to `frames` frames into one buffer per channel. */
 uint32_t rt_ring_read_planar(rt_ring *ring, float *const *planes, uint32_t frames);
+/* Consumer: add up to `frames` interleaved frames into `dst` (a mix); return the frames added. */
+uint32_t rt_ring_read_add(rt_ring *ring, float *dst, uint32_t frames);
+/* Consumer: add up to `frames` frames into one buffer per channel. */
+uint32_t rt_ring_read_add_planar(rt_ring *ring, float *const *planes, uint32_t frames);
 
 #endif /* RT_RING_H */

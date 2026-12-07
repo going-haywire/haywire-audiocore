@@ -37,6 +37,43 @@ A stream is a lock-free ring and a few atomic counters. Its callbacks (PortAudio
 the GIL, allocate, lock or log. A Python thread drains an input ring (`rt_input_read`) or fills an
 output ring (`rt_output_write`), and reads the counters (`rt_stream_counters`).
 
+### ABI 2: the mixing output
+
+ABI 2 (`rt_abi_version() == 2`) adds a **mixer**: the stream a device's output callback plays.
+It has no ring of its own but a fixed table of output streams, one per Device Out, and its
+callback adds up what each ring holds. Several Device Outs on one device play their sum, and
+each keeps its own ring, latency and counters.
+
+```text
+Device Out --rt_output_write--> output ring --+
+Device Out --rt_output_write--> output ring --+--(rt_pa_output_callback / rt_jack_output_process
+                                                  given the mixer: the sum)--> device
+```
+
+| Function | What it does |
+|---|---|
+| `rt_mixer_new(channels, max_outputs)` | A mixer with room for `max_outputs` outputs; free it with `rt_stream_free` once its device is stopped (its outputs are not freed). |
+| `rt_mixer_add(mixer, output)` | The output joins the sum from the next callback on, while the device plays or not. `-1` when the table is full, the output is in already, or the channel counts differ. |
+| `rt_mixer_remove(mixer, output)` | The output leaves the sum. It returns once no callback reads it any more, so that the output may be reset or freed. |
+
+- **A dry ring stays the output's own.** It adds silence while the others play on, and only that
+  output counts it: `ring_dropped_frames`, which for an output now counts the frames its ring
+  lacked once something had played, and `rt_output_ran_dry`. A ring that has played nothing yet,
+  since it was made, reset or added, is no dropout.
+- **An output in a mixer counts the mixer's calls:** `callbacks`, `frames_delivered` (the frames
+  the device asked of it) and `period_frames` (the device period). The device's own flags
+  (`overflows`) and the callback's timing (`cb_max_ns`, `cb_gap_max_ns`) are the mixer's.
+- **The fill** a latency controller steers by is `rt_read_available(output)`: the frames still to
+  play.
+- **One call into C per block:** `rt_output_write` alone. Its dropouts and period are in the
+  counters, which a status timer reads.
+- **The sum can clip**, as Haywire's Python mix did; nothing limits it.
+- **Unchanged from ABI 1:** the input side, and an output stream handed to the callback itself,
+  which plays its own ring alone.
+
+The loader's contract stays: `haybale-audio` refuses a library whose `rt_abi_version()` it does not
+know, and runs its Python path instead.
+
 ## Development
 
 Needs CMake 3.20 or newer and a C compiler.

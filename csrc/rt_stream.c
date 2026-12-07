@@ -4,12 +4,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static void yield_thread(void) { SwitchToThread(); }
+#else
+#include <sched.h>
+static void yield_thread(void) { sched_yield(); }
+#endif
+
 #include "rt_adc.h"
 #include "rt_atomic.h"
 #include "rt_clock.h"
 #include "rt_ring.h"
 
-enum { RT_INPUT = 1, RT_OUTPUT = 2 };
+enum { RT_INPUT = 1, RT_OUTPUT = 2, RT_MIXER = 3 };
 
 struct rt_stream {
     int direction;
@@ -29,6 +40,12 @@ struct rt_stream {
 
     rt_atomic_u64 ran_dry; /* output: set by the callback, taken by rt_output_ran_dry */
 
+    /* Mixer: a fixed table of output streams (their addresses, 0 for a free slot), and the
+       callback's sequence, odd while a callback runs (rt_mixer_remove waits on it). */
+    uint32_t slot_count;
+    rt_atomic_u64 *slots;
+    rt_atomic_u64 sequence;
+
     rt_atomic_u64 frames_delivered;
     rt_atomic_u64 ring_dropped_frames;
     rt_atomic_u64 adc_missed_frames;
@@ -42,9 +59,11 @@ struct rt_stream {
 
 int rt_abi_version(void) { return RT_ABI_VERSION; }
 
+/* A stream; a mixer (ring_frames 0) has no ring: its ring stays empty, with no room. */
 static rt_stream *stream_new(int direction, uint32_t channels, double sample_rate,
                              uint32_t ring_frames, uint32_t block_frames) {
-    if (channels == 0 || ring_frames == 0 || block_frames == 0) return NULL;
+    if (channels == 0 || block_frames == 0) return NULL;
+    if (ring_frames == 0 && direction != RT_MIXER) return NULL;
     rt_stream *s = (rt_stream *)calloc(1, sizeof *s);
     if (s == NULL) return NULL;
     s->direction = direction;
@@ -53,7 +72,8 @@ static rt_stream *stream_new(int direction, uint32_t channels, double sample_rat
     rt_adc_init(&s->gaps, sample_rate);
     s->ports = (void **)calloc(channels, sizeof(void *));
     s->planes = (float **)calloc(channels, sizeof(float *));
-    if (s->ports == NULL || s->planes == NULL || rt_ring_init(&s->ring, ring_frames, channels)) {
+    if (s->ports == NULL || s->planes == NULL ||
+        (direction != RT_MIXER && rt_ring_init(&s->ring, ring_frames, channels))) {
         rt_stream_free(s);
         return NULL;
     }
@@ -70,9 +90,57 @@ rt_stream *rt_output_new(uint32_t channels, uint32_t ring_frames) {
     return stream_new(RT_OUTPUT, channels, 1.0, ring_frames, 1);
 }
 
+rt_stream *rt_mixer_new(uint32_t channels, uint32_t max_outputs) {
+    if (max_outputs == 0) return NULL;
+    rt_stream *s = stream_new(RT_MIXER, channels, 1.0, 0, 1);
+    if (s == NULL) return NULL;
+    s->slots = (rt_atomic_u64 *)calloc(max_outputs, sizeof(rt_atomic_u64));
+    if (s->slots == NULL) {
+        rt_stream_free(s);
+        return NULL;
+    }
+    s->slot_count = max_outputs;
+    return s;
+}
+
+int rt_mixer_add(rt_stream *mixer, rt_stream *output) {
+    if (mixer == NULL || output == NULL || mixer->direction != RT_MIXER ||
+        output->direction != RT_OUTPUT || output->channels != mixer->channels)
+        return -1;
+    uint64_t address = (uint64_t)(uintptr_t)output;
+    uint32_t free_slot = mixer->slot_count;
+    for (uint32_t i = 0; i < mixer->slot_count; i++) {
+        uint64_t held = rt_load_seq(&mixer->slots[i]);
+        if (held == address) return -1;
+        if (held == 0 && free_slot == mixer->slot_count) free_slot = i;
+    }
+    if (free_slot == mixer->slot_count) return -1;
+    /* Nothing from a time before this mixer plays it: the first short period is no running dry. */
+    output->played = 0;
+    rt_store_seq(&mixer->slots[free_slot], address);
+    return 0;
+}
+
+int rt_mixer_remove(rt_stream *mixer, rt_stream *output) {
+    if (mixer == NULL || output == NULL || mixer->direction != RT_MIXER) return -1;
+    uint64_t address = (uint64_t)(uintptr_t)output;
+    uint32_t i = 0;
+    while (i < mixer->slot_count && rt_load_seq(&mixer->slots[i]) != address) i++;
+    if (i == mixer->slot_count) return -1;
+    rt_store_seq(&mixer->slots[i], 0);
+    /* A callback that began before the slot was cleared may still read the output: wait for it
+       to end. One that begins after sees the slot empty. (Both sides are sequentially consistent:
+       either this load sees the callback's begin, or the callback's load sees the cleared slot.) */
+    uint64_t seen = rt_load_seq(&mixer->sequence);
+    if (seen & 1)
+        while (rt_load_seq(&mixer->sequence) == seen) yield_thread();
+    return 0;
+}
+
 void rt_stream_free(rt_stream *s) {
     if (s == NULL) return;
     rt_ring_free(&s->ring);
+    free(s->slots);
     free(s->ports);
     free(s->planes);
     free(s);
@@ -145,10 +213,45 @@ static void input_stored(rt_stream *s, uint32_t frames, uint32_t stored) {
     rt_fetch_max(&s->ring_high_water, rt_ring_read_available(&s->ring));
 }
 
-/* Output: zeros after the frames that played, and ran dry if that was after something played. */
+/* Output: zeros after the frames that played, and ran dry if that was after something played;
+   the frames it lacked then are counted. */
 static void output_played(rt_stream *s, uint32_t frames, uint32_t played) {
-    if (played < frames && s->played) rt_store_relaxed(&s->ran_dry, 1);
+    if (played < frames && s->played) {
+        rt_store_relaxed(&s->ran_dry, 1);
+        rt_fetch_add(&s->ring_dropped_frames, frames - played);
+    }
     if (played > 0) s->played = 1;
+}
+
+/* A mixer's output, at the mixer's callback: its count, its period, and what the device asked. */
+static void mixed_output_begins(rt_stream *o, uint32_t frames) {
+    rt_fetch_add(&o->callbacks, 1);
+    rt_store_relaxed(&o->period_frames, frames);
+    rt_fetch_add(&o->frames_delivered, frames);
+}
+
+/* Mixer: the sum of its outputs into `out` (interleaved, zeroed), each as much as its ring holds.
+   Between the sequence's two steps the callback may read the outputs in the slots. */
+static void mix_interleaved(rt_stream *m, float *out, uint32_t frames) {
+    rt_fetch_add_seq(&m->sequence, 1);
+    for (uint32_t i = 0; i < m->slot_count; i++) {
+        rt_stream *o = (rt_stream *)(uintptr_t)rt_load_seq(&m->slots[i]);
+        if (o == NULL) continue;
+        mixed_output_begins(o, frames);
+        output_played(o, frames, rt_ring_read_add(&o->ring, out, frames));
+    }
+    rt_fetch_add_seq(&m->sequence, 1);
+}
+
+static void mix_planar(rt_stream *m, float *const *planes, uint32_t frames) {
+    rt_fetch_add_seq(&m->sequence, 1);
+    for (uint32_t i = 0; i < m->slot_count; i++) {
+        rt_stream *o = (rt_stream *)(uintptr_t)rt_load_seq(&m->slots[i]);
+        if (o == NULL) continue;
+        mixed_output_begins(o, frames);
+        output_played(o, frames, rt_ring_read_add_planar(&o->ring, planes, frames));
+    }
+    rt_fetch_add_seq(&m->sequence, 1);
 }
 
 int rt_pa_input_callback(const void *input, void *output, unsigned long frames,
@@ -184,9 +287,15 @@ int rt_pa_output_callback(const void *input, void *output, unsigned long frames,
     (void)input;
     (void)time_info;
     float *out = (float *)output;
-    uint32_t played = rt_ring_read(&s->ring, out, n);
-    memset(out + (size_t)played * s->channels, 0, (size_t)(n - played) * s->channels * sizeof(float));
-    output_played(s, n, played);
+    if (s->direction == RT_MIXER) {
+        memset(out, 0, (size_t)n * s->channels * sizeof(float));
+        mix_interleaved(s, out, n);
+    } else {
+        uint32_t played = rt_ring_read(&s->ring, out, n);
+        memset(out + (size_t)played * s->channels, 0,
+               (size_t)(n - played) * s->channels * sizeof(float));
+        output_played(s, n, played);
+    }
     if (status_flags & RT_PA_OUTPUT_UNDERFLOW) rt_fetch_add(&s->overflows, 1);
     callback_ends(s, start);
     return RT_PA_CONTINUE;
@@ -207,10 +316,16 @@ int rt_jack_output_process(uint32_t nframes, void *arg) {
     uint64_t start = callback_begins(s, nframes);
     for (uint32_t c = 0; c < s->channels; c++)
         s->planes[c] = (float *)s->port_get_buffer(s->ports[c], nframes);
-    uint32_t played = rt_ring_read_planar(&s->ring, s->planes, nframes);
-    for (uint32_t c = 0; c < s->channels; c++)
-        memset(s->planes[c] + played, 0, (size_t)(nframes - played) * sizeof(float));
-    output_played(s, nframes, played);
+    if (s->direction == RT_MIXER) {
+        for (uint32_t c = 0; c < s->channels; c++)
+            memset(s->planes[c], 0, (size_t)nframes * sizeof(float));
+        mix_planar(s, s->planes, nframes);
+    } else {
+        uint32_t played = rt_ring_read_planar(&s->ring, s->planes, nframes);
+        for (uint32_t c = 0; c < s->channels; c++)
+            memset(s->planes[c] + played, 0, (size_t)(nframes - played) * sizeof(float));
+        output_played(s, nframes, played);
+    }
     callback_ends(s, start);
     return 0;
 }
