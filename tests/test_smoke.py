@@ -83,11 +83,11 @@ def test_a_mixer_plays_the_sum_of_its_outputs(rt):
     assert lib.rt_output_write(outputs[0], full, 256) == 256
     assert lib.rt_output_write(outputs[1], half, 128) == 128
     device = ffi.new("float[]", 2 * 256)
-    for _ in range(2):  # the second period: output 1 runs dry, output 0 has nothing more either
-        assert lib.rt_pa_output_callback(ffi.NULL, device, 256, ffi.NULL, 0, mixer) == 0
-        if _ == 0:
-            assert list(device[0 : 2 * 128]) == [0.75] * (2 * 128)
-            assert list(device[2 * 128 : 2 * 256]) == [0.5] * (2 * 128)
+    assert lib.rt_pa_output_callback(ffi.NULL, device, 256, ffi.NULL, 0, mixer) == 0
+    assert list(device[0 : 2 * 128]) == [0.75] * (2 * 128)
+    assert list(device[2 * 128 : 2 * 256]) == [0.5] * (2 * 128)
+    # The second period: output 1's ring is dry after it had played, a whole period of dropout.
+    assert lib.rt_pa_output_callback(ffi.NULL, device, 256, ffi.NULL, 0, mixer) == 0
     counters = ffi.new("rt_counters *")
     lib.rt_stream_counters(outputs[1], counters)
     assert (counters.callbacks, counters.period_frames, counters.ring_dropped_frames) == (2, 256, 256)
