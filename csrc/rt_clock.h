@@ -5,7 +5,9 @@
 #include <stdint.h>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 
 static inline uint64_t rt_now_ns(void) {

@@ -33,7 +33,7 @@ def test_abi_version(rt):
 def test_every_declared_function_is_exported(rt):
     ffi, lib = rt
     names = _declared(haywire_audiocore.CDEF)
-    assert len(names) == 18
+    assert len(names) == 21
     for name in sorted(names):
         assert getattr(lib, name) is not None, name
 
@@ -46,7 +46,13 @@ def test_cdef_declares_what_the_header_does():
 def test_the_callbacks_are_function_pointers(rt):
     """haybale-audio hands these to Pa_OpenStream and jack_set_process_callback."""
     ffi, lib = rt
-    for name in ("rt_pa_input_callback", "rt_pa_output_callback", "rt_jack_input_process", "rt_jack_xrun"):
+    for name in (
+        "rt_pa_input_callback",
+        "rt_pa_output_callback",
+        "rt_jack_input_process",
+        "rt_jack_output_process",
+        "rt_jack_xrun",
+    ):
         pointer = ffi.addressof(lib, name)
         assert ffi.cast("uintptr_t", pointer) != 0
 
@@ -63,6 +69,33 @@ def test_a_block_goes_through_the_ring(rt):
     counters = ffi.new("rt_counters *")
     lib.rt_stream_counters(stream, counters)
     assert (counters.frames_delivered, counters.ring_dropped_frames) == (256, 0)
+
+
+def test_a_mixer_plays_the_sum_of_its_outputs(rt):
+    """ABI 2: one ring per Device Out, summed by the device's callback; a dry one counts alone."""
+    ffi, lib = rt
+    mixer = ffi.gc(lib.rt_mixer_new(2, 4), lib.rt_stream_free)
+    outputs = [ffi.gc(lib.rt_output_new(2, 1024), lib.rt_stream_free) for _ in range(2)]
+    for output in outputs:
+        assert lib.rt_mixer_add(mixer, output) == 0
+    full = ffi.new("float[]", [0.5] * (2 * 256))
+    half = ffi.new("float[]", [0.25] * (2 * 128))
+    assert lib.rt_output_write(outputs[0], full, 256) == 256
+    assert lib.rt_output_write(outputs[1], half, 128) == 128
+    device = ffi.new("float[]", 2 * 256)
+    assert lib.rt_pa_output_callback(ffi.NULL, device, 256, ffi.NULL, 0, mixer) == 0
+    assert list(device[0 : 2 * 128]) == [0.75] * (2 * 128)
+    assert list(device[2 * 128 : 2 * 256]) == [0.5] * (2 * 128)
+    # The second period: output 1's ring is dry after it had played, a whole period of dropout.
+    assert lib.rt_pa_output_callback(ffi.NULL, device, 256, ffi.NULL, 0, mixer) == 0
+    counters = ffi.new("rt_counters *")
+    lib.rt_stream_counters(outputs[1], counters)
+    assert (counters.callbacks, counters.period_frames, counters.ring_dropped_frames) == (2, 256, 256)
+    lib.rt_stream_counters(mixer, counters)
+    assert (counters.callbacks, counters.frames_delivered) == (2, 512)
+    for output in outputs:
+        assert lib.rt_mixer_remove(mixer, output) == 0
+    assert lib.rt_mixer_remove(mixer, outputs[0]) == -1
 
 
 def test_the_adc_gap_table_through_the_callback(rt):

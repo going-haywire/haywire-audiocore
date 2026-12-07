@@ -133,3 +133,45 @@ uint32_t rt_ring_read_planar(rt_ring *ring, float *const *planes, uint32_t frame
     rt_store_release(&ring->read, read + frames);
     return frames;
 }
+
+static void add_into(float *dst, const float *src, size_t samples) {
+    for (size_t i = 0; i < samples; i++) dst[i] += src[i];
+}
+
+uint32_t rt_ring_read_add(rt_ring *ring, float *dst, uint32_t frames) {
+    uint64_t read = rt_load_relaxed(&ring->read);
+    uint64_t write = rt_load_acquire(&ring->write);
+    uint32_t held = (uint32_t)(write - read);
+    if (frames > held) frames = held;
+    if (frames == 0) return 0;
+    rt_span s = span(ring, read, frames);
+    add_into(dst, s.first, (size_t)s.first_frames * ring->channels);
+    if (s.second_frames)
+        add_into(dst + (size_t)s.first_frames * ring->channels, s.second,
+                 (size_t)s.second_frames * ring->channels);
+    rt_store_release(&ring->read, read + frames);
+    return frames;
+}
+
+static void deinterleave_add(float *const *planes, const float *src, uint32_t channels,
+                             uint32_t offset, uint32_t frames) {
+    for (uint32_t c = 0; c < channels; c++) {
+        float *plane = planes[c] + offset;
+        const float *in = src + c;
+        for (uint32_t f = 0; f < frames; f++, in += channels) plane[f] += *in;
+    }
+}
+
+uint32_t rt_ring_read_add_planar(rt_ring *ring, float *const *planes, uint32_t frames) {
+    uint64_t read = rt_load_relaxed(&ring->read);
+    uint64_t write = rt_load_acquire(&ring->write);
+    uint32_t held = (uint32_t)(write - read);
+    if (frames > held) frames = held;
+    if (frames == 0) return 0;
+    rt_span s = span(ring, read, frames);
+    deinterleave_add(planes, s.first, ring->channels, 0, s.first_frames);
+    if (s.second_frames)
+        deinterleave_add(planes, s.second, ring->channels, s.first_frames, s.second_frames);
+    rt_store_release(&ring->read, read + frames);
+    return frames;
+}

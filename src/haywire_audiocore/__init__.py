@@ -16,7 +16,7 @@ from pathlib import Path
 __all__ = ["ABI_VERSION", "CDEF", "library_path"]
 
 #: The ABI this package's library implements and ``CDEF`` declares (``RT_ABI_VERSION``).
-ABI_VERSION = 1
+ABI_VERSION = 2
 
 #: The library's declarations for ``cffi.FFI.cdef``: ``include/haywire_audiocore.h``, declaration
 #: for declaration, without its comments and preprocessor lines.
@@ -48,6 +48,9 @@ int rt_abi_version(void);
 rt_stream *rt_input_new(uint32_t channels, double sample_rate, uint32_t ring_frames,
                         uint32_t block_frames);
 rt_stream *rt_output_new(uint32_t channels, uint32_t ring_frames);
+rt_stream *rt_mixer_new(uint32_t channels, uint32_t max_outputs);
+int rt_mixer_add(rt_stream *mixer, rt_stream *output);
+int rt_mixer_remove(rt_stream *mixer, rt_stream *output);
 void rt_stream_free(rt_stream *stream);
 void rt_stream_reset(rt_stream *stream);
 void rt_stream_counters(rt_stream *stream, rt_counters *out);

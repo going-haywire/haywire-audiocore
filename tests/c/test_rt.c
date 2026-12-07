@@ -1,6 +1,7 @@
 /*
  * The C unit tests, run by ctest: the ring (wraparound, a concurrent producer and consumer), the
- * ADC gaps from the shared table, and fake devices driving the PortAudio and JACK callbacks.
+ * ADC gaps from the shared table, fake devices driving the PortAudio and JACK callbacks, and the
+ * mixer (the sum, a ring that runs dry, outputs joining and leaving while the device plays).
  *
  *     test_rt <path of adc_gaps.tsv>
  */
@@ -11,16 +12,42 @@
 
 #include "haywire_audiocore.h"
 #include "rt_adc.h"
+#include "rt_atomic.h"
 #include "rt_ring.h"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 typedef HANDLE thread_t;
-static DWORD WINAPI thread_entry(LPVOID arg);
 #else
 #include <pthread.h>
 typedef pthread_t thread_t;
+#endif
+
+/* A thread running `*fn`; joined by thread_join. */
+typedef void (*thread_fn)(void);
+#if defined(_WIN32)
+static DWORD WINAPI thread_entry(LPVOID arg) {
+    (*(thread_fn *)arg)();
+    return 0;
+}
+static int thread_start(thread_t *t, thread_fn *fn) {
+    *t = CreateThread(NULL, 0, thread_entry, fn, 0, NULL);
+    return *t != NULL ? 0 : -1;
+}
+static void thread_join(thread_t t) {
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+#else
+static void *thread_entry(void *arg) {
+    (*(thread_fn *)arg)();
+    return NULL;
+}
+static int thread_start(thread_t *t, thread_fn *fn) {
+    return pthread_create(t, NULL, thread_entry, fn);
+}
+static void thread_join(thread_t t) { pthread_join(t, NULL); }
 #endif
 
 static int failures = 0;
@@ -143,30 +170,12 @@ static void produce(void) {
     }
 }
 
-#if defined(_WIN32)
-static DWORD WINAPI thread_entry(LPVOID arg) {
-    (void)arg;
-    produce();
-    return 0;
-}
-#else
-static void *thread_entry(void *arg) {
-    (void)arg;
-    produce();
-    return NULL;
-}
-#endif
-
 static void test_ring_concurrent(void) {
     current = "ring concurrent";
     CHECK(rt_ring_init(&conc_ring, CONC_CAP, CONC_CH) == 0);
     thread_t producer;
-#if defined(_WIN32)
-    producer = CreateThread(NULL, 0, thread_entry, NULL, 0, NULL);
-    CHECK(producer != NULL);
-#else
-    CHECK(pthread_create(&producer, NULL, thread_entry, NULL) == 0);
-#endif
+    static thread_fn producer_fn = produce;
+    CHECK(thread_start(&producer, &producer_fn) == 0);
     float buf[CONC_CH * 257];
     uint32_t next = 0, n = 257, wrong = 0;
     while (next < CONC_FRAMES) {
@@ -175,12 +184,7 @@ static void test_ring_concurrent(void) {
         next += got;
         n = n > 1 ? n - 1 : 257;
     }
-#if defined(_WIN32)
-    WaitForSingleObject(producer, INFINITE);
-    CloseHandle(producer);
-#else
-    pthread_join(producer, NULL);
-#endif
+    thread_join(producer);
     CHECK_EQ(wrong, 0);
     CHECK_EQ(next, CONC_FRAMES);
     CHECK_EQ(rt_ring_read_available(&conc_ring), 0);
@@ -405,6 +409,232 @@ static void test_jack(void) {
     rt_stream_free(outs);
 }
 
+/* -- the mixer ---------------------------------------------------------------------------- */
+
+/* Output i of a mixer test plays a constant: 2^i on channel 0, a quarter more on each next one. */
+static float constant(uint32_t output, uint32_t channel) {
+    return (float)(1u << output) + (float)channel * 0.25f;
+}
+
+static void write_constant(rt_stream *o, uint32_t output, uint32_t frames, uint32_t channels) {
+    float buf[4 * 256];
+    for (uint32_t f = 0; f < frames; f++)
+        for (uint32_t c = 0; c < channels; c++) buf[f * channels + c] = constant(output, c);
+    CHECK_EQ(rt_output_write(o, buf, frames), frames);
+}
+
+static void test_mixer_sum(void) {
+    current = "mixer sum";
+    enum { CH = 2, N = 64 };
+    rt_stream *m = rt_mixer_new(CH, 4);
+    CHECK(m != NULL);
+    CHECK_EQ(rt_read_available(m), 0);
+    CHECK_EQ(rt_write_available(m), 0);
+    rt_stream *o[3];
+    float in[CH * N], dev[CH * N];
+    for (uint32_t i = 0; i < 3; i++) {
+        o[i] = rt_output_new(CH, 4 * N);
+        CHECK_EQ(rt_mixer_add(m, o[i]), 0);
+    }
+    /* Output 0 plays a ramp, 1 and 2 constants: the device gets their sum. */
+    fill(in, 0, N, CH);
+    CHECK_EQ(rt_output_write(o[0], in, N), N);
+    write_constant(o[1], 1, N, CH);
+    write_constant(o[2], 2, N, CH);
+    memset(dev, 0xff, sizeof dev);
+    CHECK_EQ(rt_pa_output_callback(NULL, dev, N, NULL, 0, m), RT_PA_CONTINUE);
+    int ok = 1;
+    for (uint32_t f = 0; f < N; f++)
+        for (uint32_t c = 0; c < CH; c++)
+            ok &= dev[f * CH + c] == sample(f, c) + constant(1, c) + constant(2, c);
+    CHECK(ok);
+    for (uint32_t i = 0; i < 3; i++) CHECK_EQ(rt_read_available(o[i]), 0);
+
+    /* No outputs: silence. */
+    for (uint32_t i = 0; i < 3; i++) CHECK_EQ(rt_mixer_remove(m, o[i]), 0);
+    memset(dev, 0xff, sizeof dev);
+    rt_pa_output_callback(NULL, dev, N, NULL, 0, m);
+    int silent = 1;
+    for (int i = 0; i < CH * N; i++) silent &= dev[i] == 0.0f;
+    CHECK(silent);
+
+    /* JACK: the same sum, de-interleaved into the ports. */
+    float bufs[CH][N];
+    void *ports[CH];
+    for (int c = 0; c < CH; c++) ports[c] = bufs[c];
+    rt_jack_attach(m, fake_port_get_buffer, ports);
+    CHECK_EQ(rt_mixer_add(m, o[1]), 0);
+    CHECK_EQ(rt_mixer_add(m, o[2]), 0);
+    write_constant(o[1], 1, N, CH);
+    write_constant(o[2], 2, N / 2, CH); /* half a period, then dry */
+    for (int c = 0; c < CH; c++)
+        for (int f = 0; f < N; f++) bufs[c][f] = -1.0f;
+    CHECK_EQ(rt_jack_output_process(N, m), 0);
+    ok = 1;
+    for (uint32_t f = 0; f < N; f++)
+        for (uint32_t c = 0; c < CH; c++)
+            ok &= bufs[c][f] == constant(1, c) + (f < N / 2 ? constant(2, c) : 0.0f);
+    CHECK(ok);
+    for (uint32_t i = 0; i < 3; i++) {
+        rt_mixer_remove(m, o[i]);
+        rt_stream_free(o[i]);
+    }
+    rt_stream_free(m);
+}
+
+static void test_mixer_dry_output(void) {
+    current = "mixer: one output runs dry";
+    enum { CH = 2, N = 64 };
+    rt_stream *m = rt_mixer_new(CH, 2);
+    rt_stream *a = rt_output_new(CH, 8 * N), *b = rt_output_new(CH, 8 * N);
+    CHECK_EQ(rt_mixer_add(m, a), 0);
+    CHECK_EQ(rt_mixer_add(m, b), 0);
+    float dev[CH * N];
+    /* b has written nothing yet: its empty ring is no dropout, and a plays on. */
+    write_constant(a, 0, 3 * N, CH);
+    rt_pa_output_callback(NULL, dev, N, NULL, 0, m);
+    CHECK(dev[0] == constant(0, 0) && dev[CH * N - 1] == constant(0, 1));
+    CHECK(!rt_output_ran_dry(b));
+    /* b plays a quarter period, then runs dry: a's sound is whole, b's dropout is b's alone. */
+    write_constant(b, 1, N / 4, CH);
+    rt_pa_output_callback(NULL, dev, N, NULL, RT_PA_OUTPUT_UNDERFLOW, m);
+    int ok = 1;
+    for (uint32_t f = 0; f < N; f++)
+        for (uint32_t c = 0; c < CH; c++)
+            ok &= dev[f * CH + c] == constant(0, c) + (f < N / 4 ? constant(1, c) : 0.0f);
+    CHECK(ok);
+    rt_pa_output_callback(NULL, dev, N, NULL, 0, m);
+    CHECK(dev[0] == constant(0, 0) && dev[CH * N - 1] == constant(0, 1));
+    CHECK(rt_output_ran_dry(b));
+    CHECK(!rt_output_ran_dry(a));
+
+    rt_counters ka, kb, km;
+    rt_stream_counters(a, &ka);
+    rt_stream_counters(b, &kb);
+    rt_stream_counters(m, &km);
+    CHECK_EQ(ka.ring_dropped_frames, 0);
+    /* The rest of b's first period is no dropout (nothing had played before it); the next one is. */
+    CHECK_EQ(kb.ring_dropped_frames, N);
+    /* Each output counts the mixer's calls, period and frames; the device's flags are the mixer's. */
+    CHECK_EQ(ka.callbacks, 3);
+    CHECK_EQ(kb.callbacks, 3);
+    CHECK_EQ(ka.frames_delivered, 3 * N);
+    CHECK_EQ(ka.period_frames, N);
+    CHECK_EQ(ka.overflows, 0);
+    CHECK_EQ(ka.ring_high_water, 3 * N);
+    CHECK_EQ(km.callbacks, 3);
+    CHECK_EQ(km.frames_delivered, 3 * N);
+    CHECK_EQ(km.period_frames, N);
+    CHECK_EQ(km.overflows, 1);
+    CHECK_EQ(km.ring_dropped_frames, 0);
+
+    /* Taken out and added again: its first short period is no dropout. */
+    CHECK_EQ(rt_mixer_remove(m, b), 0);
+    CHECK_EQ(rt_mixer_add(m, b), 0);
+    rt_pa_output_callback(NULL, dev, N, NULL, 0, m);
+    CHECK(!rt_output_ran_dry(b));
+    rt_stream_counters(b, &kb);
+    CHECK_EQ(kb.ring_dropped_frames, N);
+
+    rt_mixer_remove(m, a);
+    rt_mixer_remove(m, b);
+    rt_stream_free(a);
+    rt_stream_free(b);
+    rt_stream_free(m);
+}
+
+static void test_mixer_table(void) {
+    current = "mixer table";
+    rt_stream *m = rt_mixer_new(2, 2);
+    rt_stream *a = rt_output_new(2, 16), *b = rt_output_new(2, 16), *c = rt_output_new(2, 16);
+    rt_stream *mono = rt_output_new(1, 16), *in = rt_input_new(2, 48000, 16, 1);
+    CHECK_EQ(rt_mixer_add(m, a), 0);
+    CHECK_EQ(rt_mixer_add(m, a), -1);    /* in already */
+    CHECK_EQ(rt_mixer_add(m, mono), -1); /* other channels */
+    CHECK_EQ(rt_mixer_add(m, in), -1);   /* not an output */
+    CHECK_EQ(rt_mixer_add(a, b), -1);    /* not a mixer */
+    CHECK_EQ(rt_mixer_add(m, b), 0);
+    CHECK_EQ(rt_mixer_add(m, c), -1);    /* full */
+    CHECK_EQ(rt_mixer_remove(m, c), -1); /* not in it */
+    CHECK_EQ(rt_mixer_remove(m, a), 0);
+    CHECK_EQ(rt_mixer_remove(m, a), -1);
+    CHECK_EQ(rt_mixer_add(m, c), 0); /* the freed slot */
+    CHECK_EQ(rt_mixer_remove(a, b), -1);
+    CHECK(rt_mixer_new(0, 2) == NULL);
+    CHECK(rt_mixer_new(2, 0) == NULL);
+    rt_stream_free(m);
+    rt_stream_free(a);
+    rt_stream_free(b);
+    rt_stream_free(c);
+    rt_stream_free(mono);
+    rt_stream_free(in);
+}
+
+/* A fake device thread plays the mixer while the main thread keeps three outputs fed and
+   replaces one at a time: taken out, freed, a new one made and added. Each output plays a
+   constant (1, 2, 4 on the left), so every frame the device gets is the sum of some of them:
+   anything else is a torn or stale read, and a read of a freed output is the sanitizers' to see. */
+enum { LIVE_CH = 2, LIVE_PERIOD = 32, LIVE_ROUNDS = 3000 };
+static rt_stream *live_mixer;
+static rt_atomic_u64 live_stop, live_wrong, live_full, live_periods;
+
+static void live_device(void) {
+    float dev[LIVE_CH * LIVE_PERIOD];
+    while (!rt_load_acquire(&live_stop)) {
+        rt_pa_output_callback(NULL, dev, LIVE_PERIOD, NULL, 0, live_mixer);
+        for (uint32_t f = 0; f < LIVE_PERIOD; f++) {
+            float left = dev[f * LIVE_CH], right = dev[f * LIVE_CH + 1];
+            if (!(left >= 0.0f && left <= 7.0f)) {
+                rt_fetch_add(&live_wrong, 1);
+                continue;
+            }
+            int voices = (int)left;
+            int count = (voices & 1) + ((voices >> 1) & 1) + ((voices >> 2) & 1);
+            if (left != (float)voices || right != left + 0.25f * (float)count)
+                rt_fetch_add(&live_wrong, 1);
+            if (voices == 7) rt_fetch_add(&live_full, 1);
+        }
+        rt_fetch_add(&live_periods, 1);
+    }
+}
+
+static void test_mixer_live(void) {
+    current = "mixer: outputs join and leave while the device plays";
+    live_mixer = rt_mixer_new(LIVE_CH, 4);
+    rt_store_relaxed(&live_stop, 0);
+    rt_stream *o[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        o[i] = rt_output_new(LIVE_CH, 4 * LIVE_PERIOD);
+        CHECK_EQ(rt_mixer_add(live_mixer, o[i]), 0);
+    }
+    thread_t device;
+    static thread_fn device_fn = live_device;
+    CHECK(thread_start(&device, &device_fn) == 0);
+    for (uint32_t round = 0; round < LIVE_ROUNDS; round++) {
+        for (uint32_t k = 0; k < 50; k++)
+            for (uint32_t i = 0; i < 3; i++) {
+                uint32_t room = rt_write_available(o[i]);
+                if (room) write_constant(o[i], i, room < 64 ? room : 64, LIVE_CH);
+            }
+        uint32_t i = round % 3;
+        CHECK_EQ(rt_mixer_remove(live_mixer, o[i]), 0);
+        rt_stream_free(o[i]);
+        o[i] = rt_output_new(LIVE_CH, 4 * LIVE_PERIOD);
+        write_constant(o[i], i, 2 * LIVE_PERIOD, LIVE_CH);
+        CHECK_EQ(rt_mixer_add(live_mixer, o[i]), 0);
+    }
+    rt_store_release(&live_stop, 1);
+    thread_join(device);
+    CHECK_EQ(rt_load_relaxed(&live_wrong), 0);
+    CHECK(rt_load_relaxed(&live_periods) > 0);
+    CHECK(rt_load_relaxed(&live_full) > 0); /* the three did play together */
+    for (uint32_t i = 0; i < 3; i++) {
+        rt_mixer_remove(live_mixer, o[i]);
+        rt_stream_free(o[i]);
+    }
+    rt_stream_free(live_mixer);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: test_rt <adc_gaps.tsv>\n");
@@ -419,6 +649,10 @@ int main(int argc, char **argv) {
     test_pa_input();
     test_pa_output();
     test_jack();
+    test_mixer_sum();
+    test_mixer_dry_output();
+    test_mixer_table();
+    test_mixer_live();
     if (failures) {
         fprintf(stderr, "%d failed\n", failures);
         return 1;
